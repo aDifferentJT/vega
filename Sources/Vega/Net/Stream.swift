@@ -723,13 +723,10 @@ extension IORegistration {
         #if canImport(Network)
         if let nw { return try await nwAccept(nw) }
         #endif
-        #if os(Linux)
-        if let accepted = try await acceptOnRing() {
-            cv_tcp_accepted(accepted)
-            await Runtime.consumeBudget()
-            return try IORegistration(fd: accepted, driver: home)
-        }
-        #endif
+        // One accept at a time, not a multishot one: that takes connections
+        // nobody has asked for yet, past a server's `maxConnections` and off
+        // a socket other shards share, and a listener that closes would have
+        // to drop them unserved.
         while let res = await URing.perform(.accept(fd), owner: owner) {
             if res >= 0 {
                 // As cv_tcp_accept; on a Unix socket it fails, harmlessly.

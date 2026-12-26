@@ -135,6 +135,83 @@ func uringRunsWhenAskedFor() {
         #expect(cancelled == 50)
     }
 
+    /// Two listeners on one socket, as shards share one. A connection the
+    /// first has not asked for is the second's to accept, and is not held by
+    /// the first, which would close it unserved if it stopped.
+    @Test func aListenerTakesNoConnectionItWasNotAskedFor() throws {
+        let rt = Runtime(workers: 1, io: .ioUring)
+        defer { rt.shutdown() }
+        let echoed = try rt.block { () async throws -> String in
+            let first = try TCPListener.bind(host: "127.0.0.1", port: 0)
+            let fd = fcntl(first.reg.fd, F_DUPFD_CLOEXEC, 0)
+            let second = TCPListener(reg: try IORegistration(fd: fd, driver: IODriver.current()))
+            let address = try SocketAddress(host: "127.0.0.1", port: first.localPort)
+
+            let one = try await TCPStream.connect(to: address)
+            _ = try await first.accept()
+            let two = try await TCPStream.connect(to: address)
+            // Time for the ring to accept it, if it were going to.
+            try await Runtime.sleep(for: .milliseconds(50))
+
+            let served = try await Runtime.withIOTimeout(for: .seconds(2)) { () async throws(IOError) -> TCPStream in
+                try await second.accept()
+            }
+            var out = IOBuffer(capacity: 16)
+            out.append("two")
+            try await two.write(out)
+            var buf = IOBuffer(capacity: 16)
+            _ = try await served.read(into: &buf)
+            _ = consume one
+            return buf.string
+        }
+        #expect(echoed == "two")
+    }
+
+    /// A server stops while clients connect to a socket another listener
+    /// shares, as a shard's does in a rolling restart. What its accept loop
+    /// had taken it serves; the rest is the other listener's. None is closed
+    /// unserved, though no connection was open when it began to stop.
+    @Test func aStoppingServerServesWhatItAccepted() throws {
+        let rt = Runtime(workers: 2, io: .ioUring)
+        defer { rt.shutdown() }
+        let lost = try rt.block { () async throws -> Int in
+            let kept = try TCPListener.bind(host: "127.0.0.1", port: 0)
+            let address = try SocketAddress(host: "127.0.0.1", port: kept.localPort)
+            @Sendable func answer(_ stream: consuming TCPStream) async {
+                var out = IOBuffer(capacity: 1)
+                out.append("x")
+                try? await stream.write(out)
+            }
+            var lost = 0
+            for round in 0..<2000 {
+                let fd = fcntl(kept.reg.fd, F_DUPFD_CLOEXEC, 0)
+                let shared = TCPListener(reg: try IORegistration(fd: fd, driver: IODriver.current()))
+                let server = try TCPServer.serve(shared) { await answer($0) }
+                let client = rt.spawn { () async -> Bool in
+                    for _ in 0..<(round % 40) { await Task.yield() }
+                    guard let s = try? await TCPStream.connect(to: address) else { return false }
+                    var buf = IOBuffer(capacity: 1)
+                    return ((try? await s.read(into: &buf)) ?? 0) == 1
+                }
+                for _ in 0..<(round % 7) { await Task.yield() }
+                await server.shutdown(gracePeriod: .seconds(5))
+                // Whatever it left in the backlog.
+                let rest = rt.spawn(with: kept.reg.fd) { fd -> Void in
+                    let fd = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+                    guard let driver = try? IODriver.current(),
+                          let reg = try? IORegistration(fd: fd, driver: driver) else { return }
+                    let other = TCPListener(reg: reg)
+                    while let s = try? await other.accept() { await answer(s) }
+                }
+                if await !client.value { lost += 1 }
+                rest.cancel()
+                await rest.value
+            }
+            return lost
+        }
+        #expect(lost == 0)
+    }
+
     /// A task off the runtime's workers uses a socket of a uring runtime: it
     /// hops onto a worker for each operation.
     @Test func socketUsedFromAnotherExecutor() throws {

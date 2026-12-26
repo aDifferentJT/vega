@@ -220,7 +220,9 @@ public final class TCPServer: @unchecked Sendable {
         stopAccepting()
         if gracePeriod > .zero {
             _ = try? await Runtime.timeout(for: gracePeriod) { [self] in
-                try? await waitUntil { _ in self.open.load(ordering: .sequentiallyConsistent) == 0 }
+                // The accept loops too: one may hold a connection it accepted
+                // as it was cancelled, which is owed the grace period as well.
+                try? await wait()
             }
         }
         let (idleWaiters, activeTasks) = poolLock.withLock { () -> ([UnsafeContinuation<Bool, Never>], [Task<Void, Never>]) in
