@@ -1,5 +1,21 @@
 # Releases
 
+## 1.1.2 — 2026-12-26
+
+Two fixes for servers that lost connections as they stopped, or shared a
+socket. No API changes.
+
+- **Accept on io_uring is single-shot again**, as in 1.1.0. The multishot
+  accept of 1.1.1 took connections `accept()` had not been called for. On a
+  socket several shards share, one shard took nearly all of them, and a
+  listener that closed dropped the ones it had queued unserved, so a rolling
+  restart lost connections. epoll was not affected.
+- **`TCPServer.shutdown(gracePeriod:)` waits for the accept loops too**, not
+  only for open connections. With none open the grace period ended at once, and
+  a connection accepted just as the server stopped was closed unserved.
+
+---
+
 ## 1.1.1 — 2026-12-12
 
 Hot-path additions and transport/QUIC optimizations for Garuda 2.2.1.
